@@ -7,6 +7,16 @@ mining-rig health checks and troubleshooting instability.
 
 Repository language: **English** (Russian: [README.ru.md](README.ru.md)).
 
+## Screenshots
+
+| GPU & VRAM (EN) | RAM (EN) |
+|---|---|
+| ![GPU & VRAM tab](screenshots/01_main_en.png) | ![RAM tab](screenshots/02_ram_en.png) |
+
+| GPU & VRAM (RU) | RAM (RU) |
+|---|---|
+| ![GPU & VRAM tab, Russian](screenshots/04_main_ru.png) | ![RAM tab, Russian](screenshots/03_ram_ru.png) |
+
 ## Components
 
 - `gputest.exe` — console engine: GPU stress test, VRAM bandwidth / integrity / wear
