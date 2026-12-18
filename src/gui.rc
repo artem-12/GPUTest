@@ -1,0 +1,3 @@
+// Встроенный движок тестов для единого файла (GUI + engine)
+#define IDR_GPUTEST 120
+IDR_GPUTEST RCDATA "gputest.exe"

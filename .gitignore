@@ -1,0 +1,19 @@
+# build artifacts
+build/
+release/
+*.exe
+*.obj
+*.res
+*.pdb
+
+# runtime output
+*.log
+gpustest_report_*.txt
+gpustest_samples.csv
+
+# temporary / scratch
+_*.png
+_*.txt
+_*.wav
+_*.mp3
+_tmp/
