@@ -7,6 +7,11 @@ mining-rig health checks and troubleshooting instability.
 
 Repository language: **English** (Russian: [README.ru.md](README.ru.md)).
 
+## Buy
+
+Ready single-file build (GUI + embedded engine, Windows 10/11 x64):
+**[DobroFile.ru — PC-check 1.6](https://DobroFile.ru/?s=3b7ee8daa)** — 500 ₽.
+
 ## Screenshots
 
 | GPU & VRAM (EN) | RAM (EN) |

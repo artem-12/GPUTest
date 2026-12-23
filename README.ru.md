@@ -1,8 +1,13 @@
-﻿# GPUTest 1.5 — тестирование GPU, VRAM и ОЗУ (NVIDIA Pascal → Blackwell, DDR4 → DDR5)
+# PC-check 1.6 — тестирование GPU, VRAM и ОЗУ (NVIDIA Pascal → Blackwell, DDR4 → DDR5)
 
 Программа для Windows x64 (C++17, MSVC): консольный движок `gputest.exe`
-и графическая оболочка `gputest-gui.exe` в стиле Windows 11 с двумя вкладками:
-«GPU и VRAM» и «ОЗУ».
+и графическая оболочка `gputest-gui.exe` в стиле Windows 11 с вкладками
+«GPU и VRAM», «ОЗУ» и «Проверка ПК».
+
+## Купить
+
+Готовая сборка единым файлом (GUI + встроенный движок, Windows 10/11 x64):
+**[DobroFile.ru — PC-check 1.6](https://DobroFile.ru/?s=3b7ee8daa)** — 500 ₽.
 
 ## Графическая оболочка (gputest-gui.exe)
 
