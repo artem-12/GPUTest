@@ -1,5 +1,5 @@
 // ============================================================================
-//  GPUTest GUI 1.5 — оболочка в стиле Windows 11
+//  GPUTest GUI 1.6 — оболочка в стиле Windows 11
 //  Windows x64, чистый Win32 (без внешних зависимостей), UTF-8
 //
 //  * автоматическое определение всех видеокарт NVIDIA (одной или нескольких)
@@ -15,13 +15,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <windowsx.h>
+#include <winioctl.h>
+#include <ntddstor.h>
 #include <dwmapi.h>
+#include <objbase.h>
+#include <wbemcli.h>
+#include <wbemidl.h>
 #include <dxgi.h>
 #include <d2d1.h>
 #include <dwrite.h>
 
 #include <string>
 #include <vector>
+#include <map>
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -36,6 +42,10 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "wbemuuid.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "/subsystem:windows")
 
 // ---------------------------------------------------------------------------
@@ -178,8 +188,10 @@ static std::mutex g_childMtx;
 static HANDLE     g_childProc = nullptr;
 
 // --- вкладка «ОЗУ» ---
-static int  g_tab = 0;                 // 0 = GPU/VRAM, 1 = ОЗУ (DDR4–DDR5), 2 = ОЗУ DDR3
+static int  g_tab = 0;                 // 0 = GPU/VRAM, 1 = ОЗУ (DDR4–DDR5), 2 = ОЗУ DDR3, 3 = Проверка ПК
 static int  g_lang  = 0;               // язык интерфейса: 0 = English, 1 = Русский
+static std::wstring g_pcStatus = L"Ready — press a check button.";
+static std::mutex   g_pcStatusMtx;
 static RamInfo    g_ramInfo;
 static EccStatus  g_eccStatus;
 static std::mutex g_ramInfoMtx;
@@ -230,11 +242,14 @@ enum HitId {
     HIT_NONE = 0, HIT_RUN = 1, HIT_REFRESH = 2, HIT_QUICK = 3,
     HIT_TAB_GPU = 4, HIT_TAB_RAM = 5, HIT_RAM_DEEP = 6, HIT_RAM_RUN = 7,
     HIT_STOP = 8, HIT_RAM_STOP = 9, HIT_TAB_DDR3 = 10, HIT_LANG = 11,
+    HIT_TAB_PC = 12, HIT_PC_BATT = 13, HIT_PC_DISK = 14, HIT_PC_DEV = 15, HIT_PC_ALL = 16,
     HIT_CARD_BASE = 100, HIT_DIMM_BASE = 200
 };
 struct Layout {
-    RECT tabGpu, tabRam, tabDdr3;        // вкладки
+    RECT tabGpu, tabRam, tabDdr3, tabPc; // вкладки
     RECT langBtn;                        // кнопка переключения языка (EN/RU)
+    // страница «Проверка ПК»
+    RECT pcTitleRect, pcDescRect, pcBatt, pcDisk, pcDev, pcAll, pcStatusRect;
     // страница GPU/VRAM
     RECT cardArea;
     std::vector<RECT> cardRects;
@@ -579,6 +594,7 @@ static void DoLayout() {
     g_lay.tabGpu   = { pad, tabTop, pad + tabW, tabTop + S(32) };
     g_lay.tabRam   = { pad + tabW + S(8), tabTop, pad + 2 * tabW + S(8), tabTop + S(32) };
     g_lay.tabDdr3  = { pad + 2 * tabW + 2 * S(8), tabTop, pad + 3 * tabW + 2 * S(8), tabTop + S(32) };
+    g_lay.tabPc    = { pad + 3 * tabW + 3 * S(8), tabTop, pad + 4 * tabW + 3 * S(8), tabTop + S(32) };
     g_lay.langBtn  = { W - pad - S(46), pad + S(2), W - pad, pad + S(2) + S(26) };
 
     int contentTop = tabTop + tabH;
@@ -644,6 +660,18 @@ static void DoLayout() {
         int rw = S(110);
         g_lay.btnRefresh = { W - pad - rw, secTop + S(2), W - pad, secTop + S(2) + S(30) };
         logTop = btnTop + btnH + gap;
+    } else if (g_tab == 3) {
+        // ================= страница «Проверка ПК» =================
+        g_lay.pcTitleRect = { pad, contentTop, W - pad, contentTop + S(30) };
+        g_lay.pcDescRect  = { pad, contentTop + S(32), W - pad, contentTop + S(32) + S(44) };
+        int rowTop = contentTop + S(86);
+        int bw = S(190), bh = btnH;
+        g_lay.pcBatt = { pad,                    rowTop, pad + bw,                rowTop + bh };
+        g_lay.pcDisk = { pad + bw + gap,         rowTop, pad + 2 * bw + gap,      rowTop + bh };
+        g_lay.pcDev  = { pad + 2 * bw + 2 * gap, rowTop, pad + 3 * bw + 2 * gap,  rowTop + bh };
+        g_lay.pcAll  = { pad,                    rowTop + bh + gap, pad + bw,     rowTop + 2 * bh + gap };
+        g_lay.pcStatusRect = { g_lay.pcAll.right + S(16), rowTop + bh + gap, W - pad, rowTop + 2 * bh + gap };
+        logTop = rowTop + 2 * bh + 2 * gap;
     } else {
         // ================= страница ОЗУ =================
         // Visible dimm list for the current tab: the DDR3 tab shows only DDR3 modules.
@@ -745,6 +773,241 @@ static void SetStatus(const std::wstring& s) {
         g_status = s;
     }
     if (g_hMain) PostMessageW(g_hMain, WM_APP_STATUS, 0, 0);
+}
+
+static void SetPcStatus(const std::wstring& s) {
+    {
+        std::lock_guard<std::mutex> lk(g_pcStatusMtx);
+        g_pcStatus = s;
+    }
+    if (g_hMain) PostMessageW(g_hMain, WM_APP_STATUS, 0, 0);
+}
+
+// ---------------------------------------------------------------------------
+//  Вкладка «Проверка ПК»: батарея, диск (SMART), устройства (WMI/реестр)
+// ---------------------------------------------------------------------------
+static void PcwQuery(const std::wstring& wql, const std::vector<std::wstring>& props,
+                     std::vector<std::map<std::wstring, std::wstring>>& out,
+                     const std::wstring& ns = L"ROOT\\CIMV2") {
+    IWbemLocator* pL = nullptr; IWbemServices* pS = nullptr; IEnumWbemClassObject* pE = nullptr;
+    IWbemClassObject* objs[8]; ULONG ret = 1;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_IWbemLocator, (LPVOID*)&pL)) && pL) {
+        BSTR nsB = SysAllocString(ns.c_str());
+        BSTR lang = SysAllocString(L"WQL");
+        BSTR q    = SysAllocString(wql.c_str());
+        if (SUCCEEDED(pL->ConnectServer(nsB, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &pS)) && pS) {
+            CoSetProxyBlanket(pS, RPC_C_AUTHN_DEFAULT, RPC_C_AUTHZ_NONE, nullptr,
+                              RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+            if (SUCCEEDED(pS->ExecQuery(lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                                        nullptr, &pE)) && pE) {
+                while (ret && SUCCEEDED(pE->Next(3000, 8, objs, &ret))) {
+                    for (ULONG i = 0; i < ret; ++i) {
+                        std::map<std::wstring, std::wstring> m;
+                        for (const auto& p : props) {
+                            VARIANT v;
+                            if (SUCCEEDED(objs[i]->Get(p.c_str(), 0, &v, nullptr, nullptr))) {
+                                std::wstring s;
+                                if (v.vt == VT_BSTR && v.bstrVal) s = v.bstrVal;
+                                else if (v.vt == VT_I4)           s = std::to_wstring(v.lVal);
+                                else if (v.vt == VT_BOOL)         s = v.boolVal ? L"yes" : L"no";
+                                else if (v.vt == VT_UI1)          s = std::to_wstring(v.bVal);
+                                else if (v.vt == VT_UI2)          s = std::to_wstring(v.uiVal);
+                                else if (v.vt == VT_UI4)          s = std::to_wstring(v.ulVal);
+                                else if (v.vt == VT_I8)           s = std::to_wstring(v.llVal);
+                                else if (v.vt == VT_UI8)          s = std::to_wstring(v.ullVal);
+                                m[p] = s;
+                                VariantClear(&v);
+                            }
+                        }
+                        out.push_back(m);
+                        objs[i]->Release();
+                    }
+                }
+            }
+            if (pE) pE->Release();
+        }
+        if (pS) pS->Release();
+        if (pL) pL->Release();
+        SysFreeString(nsB);
+        SysFreeString(lang);
+        SysFreeString(q);
+    }
+    CoUninitialize();
+}
+
+static long long RegDword(const std::wstring& path, const std::wstring& name) {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_READ, &k) != ERROR_SUCCESS) return 0;
+    wchar_t b[64] = {}; DWORD sz = sizeof(b), t = 0; long long r = 0;
+    if (RegQueryValueExW(k, name.c_str(), nullptr, &t, (LPBYTE)b, &sz) == ERROR_SUCCESS && t == REG_DWORD)
+        r = *(DWORD*)b;
+    RegCloseKey(k);
+    return r;
+}
+
+// Вердикт для отчёта: 0 = ГОДЕН, 1 = ТОРГ, 2 = НЕ БРАТЬ
+static std::wstring PcVerdictWord(int v) {
+    return v >= 2 ? TR(L"DO NOT BUY", L"НЕ БРАТЬ")
+         : v == 1 ? TR(L"NEGOTIATE", L"ТОРГ")
+         :          TR(L"GOOD", L"ГОДЕН");
+}
+
+static int PcCheckBattery() {
+    AppendLogLine(TR(L"--- Battery ---", L"--- Батарея ---"));
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    const std::wstring base = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{72631e54-79a5-4481-8ee6-9a5ba72ba2b1}\\0000";
+    long long D = RegDword(base, L"DesignCapacity");
+    long long F = RegDword(base, L"FullChargeCapacity");
+    long long C = RegDword(base, L"CycleCount");
+    int verdict = 0;
+    if (D > 0 && F > 0) {
+        long long wear = 100 - (F * 100 / D);
+        verdict = wear >= 50 ? 2 : (wear >= 20 ? 1 : 0);
+        AppendLogLine(TR(L"wear ", L"износ ") + std::to_wstring(wear) + L"%  " +
+                      TR(L"cycles: ", L"циклов: ") + std::to_wstring(C) + L"  [" +
+                      PcVerdictWord(verdict) + L"]");
+    } else {
+        AppendLogLine(TR(L"no battery / no data  [ok]", L"нет батареи / нет данных  [ок]"));
+    }
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    SetPcStatus(TR(L"Battery check done", L"Проверка батареи завершена"));
+    FileLogW(L"GUI: проверка батареи выполнена");
+    return verdict;
+}
+
+// Экранирование для строковых литералов WQL: \ -> \\, " -> \"
+static std::wstring WqEsc(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L'\\')      o += L"\\\\";
+        else if (c == L'"')  o += L"\\\"";
+        else                 o += c;
+    }
+    return o;
+}
+
+// Наработка и износ по физическим дискам: MSFT_PhysicalDisk + ASSOCIATORS OF (namespace Storage).
+// Возвращает вердикт по износу: 0 = ГОДЕН, 1 = ТОРГ, 2 = НЕ БРАТЬ.
+static int PcDiskWear() {
+    int worst = 0;
+    std::vector<std::map<std::wstring, std::wstring>> pd;
+    PcwQuery(L"SELECT ObjectId,FriendlyName FROM MSFT_PhysicalDisk",
+             { L"ObjectId", L"FriendlyName" }, pd, L"ROOT\\Microsoft\\Windows\\Storage");
+    FileLogW(L"GUI: pd rows = " + std::to_wstring((int)pd.size()));
+    for (auto& d : pd) {
+        std::wstring name = d.count(L"FriendlyName") ? d[L"FriendlyName"] : std::wstring(L"?");
+        std::wstring oid  = d.count(L"ObjectId") ? d[L"ObjectId"] : std::wstring();
+        if (oid.empty()) continue;
+        std::wstring wql = L"ASSOCIATORS OF {MSFT_PhysicalDisk.ObjectId=\"" + WqEsc(oid) +
+                           L"\"} WHERE AssocClass=MSFT_PhysicalDiskToStorageReliabilityCounter";
+        std::vector<std::map<std::wstring, std::wstring>> rc;
+        PcwQuery(wql, { L"Wear", L"PowerOnHours", L"StartStopCycleCount", L"Temperature" },
+                 rc, L"ROOT\\Microsoft\\Windows\\Storage");
+        FileLogW(L"GUI: rc rows for [" + name + L"] = " + std::to_wstring((int)rc.size()));
+        bool any = false;
+        for (auto& c : rc) {
+            any = true;
+            std::wstring line = name + L": ";
+            if (c.count(L"PowerOnHours") && !c[L"PowerOnHours"].empty())
+                line += TR(L"power-on ", L"наработка ") + c[L"PowerOnHours"] + L" h";
+            else
+                line += TR(L"power-on: n/a", L"наработка: н/д");
+            if (c.count(L"StartStopCycleCount") && !c[L"StartStopCycleCount"].empty())
+                line += TR(L", cycles ", L", циклов ") + c[L"StartStopCycleCount"];
+            if (c.count(L"Wear") && !c[L"Wear"].empty()) {
+                long long w = _wtoi64(c[L"Wear"].c_str());
+                if (w < 0) w = 0;
+                if (w > 100) w = 100;
+                if (w >= 60) worst = 2;
+                else if (w >= 20 && worst < 1) worst = 1;
+                line += TR(L", wear ", L", износ ") + std::to_wstring(w) + L"%  " +
+                         TR(L"remaining life: ", L"остаточный ресурс: ") + std::to_wstring(100 - w) + L"%";
+            } else {
+                line += TR(L", wear: n/a", L", износ: н/д");
+            }
+            AppendLogLine(line);
+        }
+        if (!any)
+            AppendLogLine(name + TR(L": reliability counters unavailable", L": счётчики надёжности недоступны"));
+    }
+    return worst;
+}
+
+static int PcCheckDisk() {
+    AppendLogLine(TR(L"--- Disk (SMART) ---", L"--- Диск (SMART) ---"));
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    int verdict = 0;
+    std::vector<std::map<std::wstring, std::wstring>> v;
+    PcwQuery(L"SELECT Model,Size,Status FROM Win32_DiskDrive", { L"Model", L"Size", L"Status" }, v);
+    for (auto& r : v) {
+        std::wstring st = r.count(L"Status") ? r[L"Status"] : L"";
+        long long sz = r.count(L"Size") ? _wtoi64(r[L"Size"].c_str()) / 1073741824 : 0;
+        if (!st.empty() && st.find(L"OK") == std::wstring::npos && verdict < 2) verdict = 2;
+        AppendLogLine((r.count(L"Model") ? r[L"Model"] : std::wstring(L"?")) +
+                      L" (" + std::to_wstring(sz) + L" GB, " + st + L") [" +
+                      (st.find(L"OK") != std::wstring::npos ? PcVerdictWord(0) : PcVerdictWord(verdict)) + L"]");
+    }
+    // наработка и остаточный ресурс: счётчики надёжности (ассоциация PhysicalDisk↔ReliabilityCounter)
+    int dw = PcDiskWear();
+    if (dw > verdict) verdict = dw;
+    std::vector<std::map<std::wstring, std::wstring>> pf;
+    PcwQuery(L"SELECT PredictFailure FROM MSStorageDriver_FailurePredictStatus",
+             { L"PredictFailure" }, pf);
+    for (auto& r : pf)
+        if (r.count(L"PredictFailure") && r[L"PredictFailure"] == L"yes") {
+            AppendLogLine(TR(L"[warning] SMART predict failure", L"[внимание] SMART предсказывает отказ"));
+            verdict = 2;
+        }
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    SetPcStatus(TR(L"Disk check done", L"Проверка диска завершена"));
+    FileLogW(L"GUI: проверка диска выполнена");
+    return verdict;
+}
+
+static int PcCheckDevices() {
+    AppendLogLine(TR(L"--- Devices ---", L"--- Устройства ---"));
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    struct DevCat { const wchar_t* guid; const wchar_t* en; const wchar_t* ru; };
+    static const DevCat cats[] = {
+        { L"{6bdd1fc6-810f-11d0-bec7-08002be2092f}", L"Camera",       L"Камера" },
+        { L"{4d36e96b-e325-11ce-bfc1-08002be10318}", L"Keyboard",     L"Клавиатура" },
+        { L"{36fc9e60-c465-11cf-8056-444553540000}", L"USB",          L"USB" },
+        { L"{4d36e972-e325-11ce-bfc1-08002be10318}", L"Network/Wi-Fi", L"Сеть/Wi-Fi" },
+        { L"{4d36e96c-e325-11ce-bfc1-08002be10318}", L"Sound",        L"Звук" },
+        { L"{4d36e96e-e325-11ce-bfc1-08002be10318}", L"Monitor",      L"Монитор" },
+        { L"{4d36e96f-e325-11ce-bfc1-08002be10318}", L"Mouse",        L"Мышь" },
+    };
+    for (const auto& c : cats) {
+        std::vector<std::map<std::wstring, std::wstring>> v;
+        std::wstring wql = std::wstring(L"SELECT Name FROM Win32_PnPEntity WHERE ClassGuid=\"") + c.guid + L"\"";
+        PcwQuery(wql, { L"Name" }, v);
+        AppendLogLine(TR(c.en, c.ru) + L": " + std::to_wstring((int)v.size()) + L"  [" +
+                      (v.size() > 0 ? TR(L"ok", L"ок") : TR(L"missing", L"нет")) + L"]");
+    }
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    SetPcStatus(TR(L"Device check done", L"Проверка устройств завершена"));
+    FileLogW(L"GUI: проверка устройств выполнена");
+    return 0; // устройства — информационная часть, вердикт не портят
+}
+
+static void PcCheckAll() {
+    AppendLogLine(TR(L"=== Full PC check ===", L"=== Полная проверка ПК ==="));
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    int vb = PcCheckBattery();
+    int vd = PcCheckDisk();
+    int ve = PcCheckDevices();
+    int worst = vb > vd ? vb : vd;
+    if (ve > worst) worst = ve;
+    AppendLogLine(TR(L"--- Verdict ---", L"--- Вердикт ---"));
+    AppendLogLine(TR(L"Battery: ", L"Батарея: ") + PcVerdictWord(vb));
+    AppendLogLine(TR(L"Disk: ", L"Диск: ") + PcVerdictWord(vd));
+    AppendLogLine(TR(L"Devices: ", L"Устройства: ") + PcVerdictWord(ve));
+    AppendLogLine(TR(L"VERDICT: ", L"ВЕРДИКТ: ") + PcVerdictWord(worst));
+    PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
+    SetPcStatus(TR(L"PC check finished", L"Проверка ПК завершена") + L" — " + PcVerdictWord(worst));
+    FileLogW(L"GUI: полная проверка ПК выполнена, вердикт: " + std::wstring(PcVerdictWord(worst)));
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,6 +1459,33 @@ static void DrawGpuPage(HDC hdc, const RECT& cr) {
     DrawText2(hdc, status, g_lay.statusRect, g_fUi, COL_TEXT2, DT_LEFT);
 }
 
+static void DrawPcPage(HDC hdc, const RECT& cr) {
+    int W = cr.right - cr.left, pad = S(20);
+
+    DrawText2(hdc, TR(L"PC check", L"Проверка ПК"), g_lay.pcTitleRect, g_fUiBold, COL_TEXT, DT_LEFT);
+    DrawText2(hdc, TR(L"Battery wear, disk SMART status and devices presence — quick hardware screen for buying and selling used PCs. Results appear in the log below.",
+                      L"Износ батареи, состояние диска (SMART) и наличие устройств — быстрый hardware-скрин перед покупкой/продажей б/у ПК. Результаты — в журнале ниже."),
+              g_lay.pcDescRect, g_fUi, COL_TEXT2, DT_LEFT);
+
+    DrawButton(hdc, g_lay.pcBatt, TR(L"Battery", L"Батарея"), false,
+               g_hover == HIT_PC_BATT, false, true);
+    DrawButton(hdc, g_lay.pcDisk, TR(L"Disk (SMART)", L"Диск (SMART)"), false,
+               g_hover == HIT_PC_DISK, false, true);
+    DrawButton(hdc, g_lay.pcDev, TR(L"Devices", L"Устройства"), false,
+               g_hover == HIT_PC_DEV, false, true);
+    DrawButton(hdc, g_lay.pcAll, TR(L"Full PC check", L"Полная проверка ПК"), true,
+               g_hover == HIT_PC_ALL, false, true);
+
+    std::wstring st;
+    {
+        std::lock_guard<std::mutex> lk(g_pcStatusMtx);
+        st = g_pcStatus;
+    }
+    FillRect(hdc, &g_lay.pcStatusRect, g_brushBg);
+    DrawText2(hdc, st, g_lay.pcStatusRect, g_fUi, COL_TEXT2, DT_LEFT);
+    (void)W;
+}
+
 static void DrawRamPage(HDC hdc, const RECT& cr) {
     int W = cr.right - cr.left, pad = S(20);
 
@@ -1327,11 +1617,11 @@ static void PaintWindow(HWND hWnd, HDC hdc) {
 
     // Заголовок: крупный, полужирный — чёткий рендеринг (без посимвольного трекинга)
     int titleY = y + S(2);
-    DrawText2(hdc, L"GPUTest", { pad, titleY, W - pad, titleY + S(30) }, g_fTitle, COL_TEXT, DT_LEFT);
-    int titleW = TextWidth(hdc, L"GPUTest", g_fTitle);
+    DrawText2(hdc, L"PC-check", { pad, titleY, W - pad, titleY + S(30) }, g_fTitle, COL_TEXT, DT_LEFT);
+    int titleW = TextWidth(hdc, L"PC-check", g_fTitle);
     // Бейдж версии — аккуратная «пилюля»
     {
-        std::wstring ver = L"1.5";
+        std::wstring ver = L"1.6";
         int verW = TextWidth(hdc, ver, g_fUi);
         RECT pill = { pad + titleW + S(10), titleY + S(5),
                       pad + titleW + S(10) + verW + S(16), titleY + S(5) + S(20) };
@@ -1357,9 +1647,11 @@ static void PaintWindow(HWND hWnd, HDC hdc) {
     DrawTab(hdc, g_lay.tabGpu, TR(L"GPU & VRAM", L"GPU и VRAM"), g_tab == 0, g_hover == HIT_TAB_GPU);
     DrawTab(hdc, g_lay.tabRam, TR(L"RAM (DDR4–DDR5)", L"ОЗУ (DDR4–DDR5)"), g_tab == 1, g_hover == HIT_TAB_RAM);
     DrawTab(hdc, g_lay.tabDdr3, TR(L"RAM DDR3", L"ОЗУ DDR3"), g_tab == 2, g_hover == HIT_TAB_DDR3);
+    DrawTab(hdc, g_lay.tabPc, TR(L"PC check", L"Проверка ПК"), g_tab == 3, g_hover == HIT_TAB_PC);
 
-    if (g_tab == 0) DrawGpuPage(hdc, cr);
-    else            DrawRamPage(hdc, cr);
+    if (g_tab == 0)      DrawGpuPage(hdc, cr);
+    else if (g_tab == 3) DrawPcPage(hdc, cr);
+    else                 DrawRamPage(hdc, cr);
 
     // рамка панели лога (общая для вкладок)
     {
@@ -1424,7 +1716,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         RescanGpus();
         DoLayout();
-        FileLogW(L"GUI: оболочка запущена, версия 1.5");
+        FileLogW(L"GUI: оболочка запущена, версия 1.6");
         return 0;
     }
     case WM_CTLCOLOREDIT: {
@@ -1481,6 +1773,7 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
         else if (PtInRect(&g_lay.tabGpu, pt)) h = HIT_TAB_GPU;
         else if (PtInRect(&g_lay.tabRam, pt)) h = HIT_TAB_RAM;
         else if (PtInRect(&g_lay.tabDdr3, pt)) h = HIT_TAB_DDR3;
+        else if (PtInRect(&g_lay.tabPc, pt))   h = HIT_TAB_PC;
         else if (g_tab == 0) {
             if (PtInRect(&g_lay.btnRun, pt)) h = HIT_RUN;
             else if (PtInRect(&g_lay.btnStop, pt)) h = HIT_STOP;
@@ -1490,6 +1783,11 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 for (size_t i = 0; i < g_lay.cardRects.size(); ++i)
                     if (PtInRect(&g_lay.cardRects[i], pt)) { h = HIT_CARD_BASE + (int)i; break; }
             }
+        } else if (g_tab == 3) {
+            if (PtInRect(&g_lay.pcBatt, pt)) h = HIT_PC_BATT;
+            else if (PtInRect(&g_lay.pcDisk, pt)) h = HIT_PC_DISK;
+            else if (PtInRect(&g_lay.pcDev, pt))  h = HIT_PC_DEV;
+            else if (PtInRect(&g_lay.pcAll, pt))  h = HIT_PC_ALL;
         } else {
             if (PtInRect(&g_lay.btnRamRun, pt))    h = HIT_RAM_RUN;
             else if (PtInRect(&g_lay.btnRamStop, pt)) h = HIT_RAM_STOP;
@@ -1508,13 +1806,16 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
     case WM_SETCURSOR: {
         bool clickable = false;
-        if (g_hover == HIT_TAB_GPU || g_hover == HIT_TAB_RAM || g_hover == HIT_TAB_DDR3 || g_hover == HIT_LANG) {
+        if (g_hover == HIT_TAB_GPU || g_hover == HIT_TAB_RAM || g_hover == HIT_TAB_DDR3 ||
+            g_hover == HIT_TAB_PC || g_hover == HIT_LANG) {
             clickable = true; // вкладки и кнопка языка нажимаются всегда
         } else if (g_hover != HIT_NONE) {
             if (g_tab == 0)
                 clickable = g_running ? (g_hover == HIT_STOP)
                                       : (g_hover == HIT_RUN || g_hover == HIT_REFRESH ||
                                          g_hover == HIT_QUICK || g_hover >= HIT_CARD_BASE);
+            else if (g_tab == 3)
+                clickable = true; // проверки ПК всегда нажимаются
             else
                 clickable = g_ramRunning ? (g_hover == HIT_RAM_STOP)
                                          : (g_hover == HIT_RAM_RUN || g_hover == HIT_RAM_DEEP ||
@@ -1554,6 +1855,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 std::thread(RamInfoLoader).detach();
             return 0;
         }
+        if (PtInRect(&g_lay.tabPc, pt) && g_tab != 3) {
+            g_tab = 3; DoLayout(); InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
 
         // переключатель языка (EN <-> RU)
         if (PtInRect(&g_lay.langBtn, pt)) {
@@ -1569,10 +1874,19 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                     : TR(L"RAM test ready", L"Готово к тесту ОЗУ");
             }
             SetWindowTextW(hWnd, g_lang == 0
-                ? L"GPUTest — GPU, VRAM & RAM diagnostics (NVIDIA Pascal → Blackwell, DDR3 → DDR5)"
-                : L"GPUTest — диагностика GPU, VRAM и ОЗУ (NVIDIA Pascal → Blackwell, DDR3 → DDR5)");
+                ? L"PC-check — GPU, VRAM & RAM diagnostics (NVIDIA Pascal → Blackwell, DDR3 → DDR5)"
+                : L"PC-check — диагностика GPU, VRAM и ОЗУ (NVIDIA Pascal → Blackwell, DDR3 → DDR5)");
             DoLayout();
             InvalidateRect(hWnd, nullptr, FALSE);
+            return 0;
+        }
+
+        if (g_tab == 3) {
+            // проверки «Проверка ПК» — быстрые, выполняются в фоне, чтобы не блокировать UI
+            if (PtInRect(&g_lay.pcBatt, pt)) { SetPcStatus(TR(L"Battery check…", L"Проверка батареи…")); std::thread(PcCheckBattery).detach(); InvalidateRect(hWnd, nullptr, FALSE); return 0; }
+            if (PtInRect(&g_lay.pcDisk, pt)) { SetPcStatus(TR(L"Disk check…", L"Проверка диска…"));     std::thread(PcCheckDisk).detach();    InvalidateRect(hWnd, nullptr, FALSE); return 0; }
+            if (PtInRect(&g_lay.pcDev, pt))  { SetPcStatus(TR(L"Device check…", L"Проверка устройств…")); std::thread(PcCheckDevices).detach();  InvalidateRect(hWnd, nullptr, FALSE); return 0; }
+            if (PtInRect(&g_lay.pcAll, pt))  { SetPcStatus(TR(L"Full PC check…", L"Полная проверка ПК…")); std::thread(PcCheckAll).detach();     InvalidateRect(hWnd, nullptr, FALSE); return 0; }
             return 0;
         }
 
@@ -1779,7 +2093,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
 
     g_hMain = CreateWindowExW(0, wc.lpszClassName,
-        L"GPUTest — GPU, VRAM & RAM diagnostics (NVIDIA Pascal → Blackwell, DDR3 → DDR5)",
+        L"PC-check — GPU, VRAM & RAM diagnostics (NVIDIA Pascal → Blackwell, DDR3 → DDR5)",
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 1020, 700,
         nullptr, nullptr, hInst, nullptr);
@@ -1799,8 +2113,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
 
 
-    AppendLogLine(TR(L"Welcome to GPUTest GUI. Tabs: «GPU & VRAM» — GPU test, «RAM (DDR4–DDR5)» and «RAM DDR3» — memory test. Press «Run test».",
-                     L"Добро пожаловать в GPUTest GUI. Вкладки: «GPU и VRAM» — тест видеокарт, «ОЗУ (DDR4–DDR5)» и «ОЗУ DDR3» — тест памяти. Нажмите «Запустить тест»."));
+    AppendLogLine(TR(L"Welcome to PC-check. Tabs: «GPU & VRAM» — GPU test, «RAM (DDR4–DDR5)» and «RAM DDR3» — memory test, «PC check» — battery/disk/devices. Press «Run test».",
+                     L"Добро пожаловать в PC-check. Вкладки: «GPU и VRAM» — тест видеокарт, «ОЗУ (DDR4–DDR5)» и «ОЗУ DDR3» — тест памяти, «Проверка ПК» — батарея/диск/устройства. Нажмите «Запустить тест»."));
     PostMessageW(g_hMain, WM_APP_LOG, 0, 0);
 
     // фоновая загрузка информации о планках ОЗУ — вкладка «ОЗУ» готова сразу

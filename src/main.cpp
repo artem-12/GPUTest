@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 //  GPUTest 1.5 — диагностика GPU и VRAM (NVIDIA, Pascal → Blackwell)
 //  Windows x64, C++17, MSVC / MinGW-w64
 //
@@ -22,6 +22,9 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <d3dcompiler.h>
+#include <wbemcli.h>
+#include <wbemidl.h>
+#include <comutil.h>
 
 #include <cstdio>
 #include <cstdint>
@@ -159,6 +162,12 @@ static std::mutex g_reportMtx;
 
 static void SetColor(WORD attr) { SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), attr); }
 
+static std::string W2S(const std::wstring& w){
+  if (w.empty()) return std::string();
+  int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+  std::string s(n, 0); WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+  return s;
+}
 static void P(const std::string& s, WORD attr = 7) {
     SetColor(attr);
     std::fputs(s.c_str(), stdout);
@@ -772,6 +781,86 @@ struct Monitor {
 };
 
 // ============================================================================
+//  Pro: HTML-отчёт с графиками + CSV
+// ============================================================================
+static std::string HtmlEsc(const std::string& s) {
+    std::string o; o.reserve(s.size());
+    for (char c : s) {
+        if (c == '<') o += "&lt;";
+        else if (c == '>') o += "&gt;";
+        else if (c == '&') o += "&amp;";
+        else o += c;
+    }
+    return o;
+}
+
+static std::string MakeChart(const std::vector<double>& xs, const std::vector<double>& ys,
+                             const std::string& color, const std::string& title) {
+    const int W = 620, H = 170, L = 42, B = 22, T = 16, R = 10;
+    if (xs.empty()) return "";
+    double xmin = xs[0], xmax = xs[0], ymin = ys[0], ymax = ys[0];
+    for (size_t i = 0; i < xs.size(); ++i) {
+        if (xs[i] < xmin) xmin = xs[i];
+        if (xs[i] > xmax) xmax = xs[i];
+        if (ys[i] < ymin) ymin = ys[i];
+        if (ys[i] > ymax) ymax = ys[i];
+    }
+    if (xmax <= xmin) xmax = xmin + 1;
+    if (ymax <= ymin) ymax = ymin + 1;
+    std::string pts;
+    for (size_t i = 0; i < xs.size(); ++i) {
+        double px = L + (xs[i] - xmin) / (xmax - xmin) * (W - L - R);
+        double py = (H - B) - (ys[i] - ymin) / (ymax - ymin) * (H - B - T);
+        pts += std::to_string((int)px) + "," + std::to_string((int)py) + " ";
+    }
+    std::string svg = "<svg width='" + std::to_string(W) + "' height='" + std::to_string(H) + "'>";
+    svg += "<rect x='0' y='0' width='" + std::to_string(W) + "' height='" + std::to_string(H) + "' fill='#101418'/>";
+    svg += "<polyline points='" + pts + "' fill='none' stroke='" + color + "' stroke-width='1.6'/>";
+    svg += "<text x='" + std::to_string(L) + "' y='12' fill='#9aa4b2' font-size='11' font-family='sans-serif'>" + HtmlEsc(title) + "</text>";
+    svg += "</svg>";
+    return svg;
+}
+
+static std::string BuildReportHtml(const std::string& gpuName, const std::string& scoreStr, const std::string& gradeStr) {
+    std::vector<double> xs, temp, power, util;
+    for (const auto& s : g_samples) { xs.push_back(s.t); temp.push_back(s.tempC); power.push_back(s.powerW); util.push_back((double)s.utilGpu); }
+    std::string h = "<!doctype html><html><head><meta charset='utf-8'><title>GPUTest report</title></head>";
+    h += "<body style='background:#0b0e12;color:#dfe3e8;font-family:sans-serif;margin:24px'>";
+    h += "<h1>GPUTest — отчёт</h1>";
+    h += "<p>GPU: " + HtmlEsc(gpuName) + " &nbsp; Оценка: <b>" + HtmlEsc(scoreStr) + "</b> (" + HtmlEsc(gradeStr) + ")</p>";
+    h += MakeChart(xs, temp, "#ff6b6b", "Температура, C");
+    h += "<br>";
+    h += MakeChart(xs, power, "#ffd166", "Мощность, W");
+    h += "<br>";
+    h += MakeChart(xs, util, "#4dabf7", "Загрузка GPU, %");
+    h += "<h2>Полный отчёт</h2><pre style='white-space:pre-wrap;color:#c6ccd4'>";
+    for (auto& line : g_report) h += HtmlEsc(line) + "\n";
+    h += "</pre></body></html>";
+    return h;
+}
+
+static void WriteSamplesCsv() {
+    if (g_samples.empty()) return;
+    std::string csvPath = ExeDir() + "\\gpustest_samples.csv";
+    std::ofstream f(csvPath);
+    if (!f.good()) return;
+    f << "t_sec,temp_c,sm_clock_mhz,mem_clock_mhz,power_w,util_gpu_pct,throttle_hex\n";
+    f.precision(2); f << std::fixed;
+    for (const Sample& s : g_samples)
+        f << s.t << "," << s.tempC << "," << s.smClock << "," << s.memClock << ","
+          << s.powerW << "," << s.utilGpu << ",0x" << std::hex << s.throttle << std::dec << "\n";
+    P("Образцы мониторинга: gpustest_samples.csv", 0x0A);
+}
+
+static std::string HtmlReportPath() {
+    SYSTEMTIME stNow; GetLocalTime(&stNow);
+    char fname[260];
+    snprintf(fname, sizeof(fname), "%s\\gpustest_report_%04d%02d%02d_%02d%02d%02d.html",
+             ExeDir().c_str(), stNow.wYear, stNow.wMonth, stNow.wDay, stNow.wHour, stNow.wMinute, stNow.wSecond);
+    return std::string(fname);
+}
+
+// ============================================================================
 //  main
 // ============================================================================
 int main(int argc, char** argv) {
@@ -784,6 +873,8 @@ int main(int argc, char** argv) {
     int stressSec = 45;
     int vramPasses = 2;      // Each pass = 3 pattern modes
     bool doStress = true, doVram = true, listOnly = false;
+    bool proHtml = false, proMonitor = false;
+    int monitorSec = 60;
     int gpuIndex = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -796,6 +887,9 @@ int main(int argc, char** argv) {
         else if (a.rfind("/d:", 0) == 0)  stressSec = std::max(1, atoi(a.c_str() + 3));
         else if (a.rfind("/p:", 0) == 0)  vramPasses = std::max(1, atoi(a.c_str() + 3));
         else if (a.rfind("/gpu:", 0) == 0) gpuIndex = std::max(0, atoi(a.c_str() + 5));
+        else if (a == "/html") proHtml = true;
+        else if (a == "/monitor") proMonitor = true;
+        else if (a.rfind("/monitor:", 0) == 0) { proMonitor = true; monitorSec = std::max(5, atoi(a.c_str() + 8)); }
         else if (a == "/? " || a == "/?" || a == "/help") {
             P("GPUTest " + std::string(APP_VERSION) + " — тест GPU и VRAM (NVIDIA Pascal-Blackwell)", 0x0E);
             P("  /d:<сек>    длительность стресс-теста GPU (по умолчанию 45)");
@@ -805,6 +899,9 @@ int main(int argc, char** argv) {
             P("  /no-stress  пропустить стресс-тест GPU");
             P("  /no-vram    пропустить тест VRAM");
             P("  /list       только показать информацию о GPU и выйти");
+            P("  /html       Pro: HTML-отчёт с графиками температуры/мощности/загрузки");
+            P("  /monitor    Pro: мониторинг NVML (60 с по умолчанию)");
+            P("  /monitor:<сек>  длительность мониторинга");
             return 0;
         }
     }
@@ -890,6 +987,30 @@ int main(int argc, char** argv) {
     P("Драйвер:         " + info.driver);
     P("VBIOS:           " + info.vbios);
     if (info.powerLimitW) P("Лимит мощности: " + FmtU(info.powerLimitW) + " W", 0xB);
+
+    // ---- Pro: режим мониторинга (только NVML, без D3D) ----
+    if (proMonitor) {
+        Section("Pro: мониторинг GPU");
+        P("Телеметрия NVML (работает и на майнинг-картах). Длительность: " + FmtU(monitorSec) + " с.", 0x8);
+        Monitor mon; mon.api = &nvml; mon.dev = dev;
+        mon.start(true);
+        double tEnd = NowSec() + monitorSec;
+        while (NowSec() < tEnd) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        mon.stop();
+        g_samples = mon.samples;
+        double maxT = 0, maxP = 0;
+        for (const auto& s : g_samples) { if (s.tempC > maxT) maxT = s.tempC; if (s.powerW > maxP) maxP = s.powerW; }
+        P("Максимальная температура: " + Fmt(maxT, 0) + " C. Максимум мощности: " + Fmt(maxP, 1) + " W.", 0xB);
+        if (maxT >= 85) P("ВНИМАНИЕ: температура достигала " + Fmt(maxT, 0) + " C — проверь охлаждение.", 0xC);
+        WriteSamplesCsv();
+        if (proHtml) {
+            std::ofstream f(HtmlReportPath());
+            if (f.good()) f << BuildReportHtml(info.name, "-", "-");
+            P("HTML-отчёт: " + HtmlReportPath(), 0x0A);
+        }
+        nvml.shutdown();
+        return 0;
+    }
 
     // поддержка: Pascal и новее
     bool supported = (ccMaj >= 6);
@@ -1592,20 +1713,11 @@ int main(int argc, char** argv) {
             P("Отчёт сохранён: " + std::string(fname), 0x0A);
         }
     }
-    // CSV с образцами мониторинга
-    if (!g_samples.empty()) {
-        std::string csvPath = ExeDir() + "\\gpustest_samples.csv";
-        std::ofstream f(csvPath);
-        if (f.good()) {
-            f << "t_sec,temp_c,sm_clock_mhz,mem_clock_mhz,power_w,util_gpu_pct,throttle_hex\n";
-            f.precision(2);
-            f << std::fixed;
-            for (const Sample& s : g_samples) {
-                f << s.t << "," << s.tempC << "," << s.smClock << "," << s.memClock << ","
-                  << s.powerW << "," << s.utilGpu << ",0x" << std::hex << s.throttle << std::dec << "\n";
-            }
-            P("Образцы мониторинга: gpustest_samples.csv", 0x0A);
-        }
+    WriteSamplesCsv();
+    if (proHtml && !g_samples.empty()) {
+        std::ofstream f(HtmlReportPath());
+        if (f.good()) f << BuildReportHtml(info.name, Fmt(score, 0), std::string(grade));
+        P("HTML-отчёт сохранён: " + HtmlReportPath(), 0x0A);
     }
 
     P("", 0);
